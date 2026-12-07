@@ -123,3 +123,10 @@ Java_com_ihtisham_broofflineai_MainActivity_nativeGetLastError(JNIEnv * env, job
     std::lock_guard<std::mutex> lock(g_mutex);
     return env->NewStringUTF(g_error.empty() ? "Unknown native error." : g_error.c_str());
 }
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_ihtisham_broofflineai_MainActivity_nativeRelease(JNIEnv *, jobject) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_stop.store(true);
+    release_model();
+}
