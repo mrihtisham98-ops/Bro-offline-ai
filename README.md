@@ -1,23 +1,21 @@
-# BRO Offline AI
+# BRO Offline AI v1.4
 
-An Android-native foundation for an offline AI coding engineer.
+BRO is an Android app that runs a user-imported GGUF model locally with llama.cpp.
+No cloud API key is required for local inference.
 
-## Current milestone
-- Native Android Java app shell
-- Import a local GGUF model into app-private storage
-- GitHub Actions workflow to build a debug APK
-
-## Important
-This foundation does **not** run AI inference yet. The next milestone is integrating llama.cpp and validating local model inference on supported Android devices. Project ZIP analysis, safe targeted code edits, backups/undo, and ZIP export will follow.
-
-## Android configuration
-- Application ID: `com.ihtisham.broofflineai`
-- Minimum Android: API 23
-- Compile/Target SDK: 35
-- Java: 17
+## v1.4 inference fixes
+- Adds llama.cpp CPU abort callback so STOP can interrupt active decode work.
+- Uses the Qwen2.5-Instruct ChatML prompt format.
+- Resets the sampler for each new message.
+- Adds native inference logs and clearer prompt/decode errors.
+- Reduces context and CPU thread pressure for entry-level Android phones.
+- Keeps both workflow YAML copies identical.
 
 ## Build
-Run `gradle assembleDebug` from the repository root, or run the **Build BRO Offline AI APK** workflow from GitHub Actions.
+GitHub Actions builds a debug APK on pushes to `main` or via manual workflow dispatch.
+The functional workflow is `.github/workflows/android-apk.yml`.
+The root `android-apk.yml` is a visible duplicate for convenience; keep both identical.
 
-## Model files
-Do not commit GGUF model files to this repository. They are large and should be imported into the app or downloaded separately by the user.
+## Model
+Import a compatible `.gguf` file from the app's Settings screen. The model file is not bundled in the APK.
+The current prompt formatting is tailored to Qwen2.5-Instruct ChatML models.
