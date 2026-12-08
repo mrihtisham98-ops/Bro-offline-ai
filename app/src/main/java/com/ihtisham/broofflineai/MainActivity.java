@@ -24,6 +24,13 @@ import android.widget.*;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.io.OutputStream;
+import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
+import java.util.zip.ZipOutputStream;
+import org.json.JSONArray;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -32,6 +39,9 @@ import java.util.concurrent.Executors;
 
 public class MainActivity extends Activity {
     private static final int PICK_MODEL = 4101;
+    private static final int IMPORT_CHAT_ZIP = 4102;
+    private static final int EXPORT_CHAT_ZIP = 4103;
+    private static final String PREF_CHAT = "chat_backup_json";
     private static final String PREFS = "bro_settings";
     private static final String PREF_SELECTED_MODEL = "selected_model";
     private static final int BG = Color.rgb(10, 14, 25);
@@ -80,6 +90,7 @@ public class MainActivity extends Activity {
         modelsDir = new File(getFilesDir(), "models");
         if (!modelsDir.exists()) modelsDir.mkdirs();
         buildShell();
+        restoreMessages();
         showPage("home");
     }
 
@@ -157,7 +168,18 @@ public class MainActivity extends Activity {
     }
 
     private void buildChat() {
-        addPageHeading("Chat with BRO", modelLoaded ? "Offline model ready" : "Set up a model in Settings to begin");
+        addPageHeading("BRO", modelLoaded ? "Online on your device · Offline AI" : "Import and load a model to start chatting");
+        LinearLayout archiveBar = new LinearLayout(this);
+        archiveBar.setOrientation(LinearLayout.HORIZONTAL);
+        Button exportZip = secondaryButton("EXPORT ZIP");
+        exportZip.setOnClickListener(v -> exportChatZip());
+        Button importZip = secondaryButton("IMPORT ZIP");
+        importZip.setOnClickListener(v -> importChatZip());
+        LinearLayout.LayoutParams archiveLp = new LinearLayout.LayoutParams(0, dp(40), 1);
+        archiveLp.rightMargin = dp(7);
+        archiveBar.addView(exportZip, archiveLp);
+        archiveBar.addView(importZip, new LinearLayout.LayoutParams(0, dp(40), 1));
+        content.addView(archiveBar, matchWrap(0, dp(8)));
         chatScroll = new ScrollView(this);
         chatScroll.setFillViewport(true);
         chatMessages = new LinearLayout(this);
@@ -295,10 +317,13 @@ public class MainActivity extends Activity {
         TextView label = text(who, 10, user ? PURPLE : TEAL, true);
         label.setPadding(dp(5), dp(2), dp(5), dp(4));
         wrap.addView(label);
-        TextView bubble = text(body, 14, TEXT, false);
-        bubble.setPadding(dp(13), dp(11), dp(13), dp(11));
-        bubble.setBackground(rounded(user ? 0xFF302B50 : PANEL_2, 17, 0, 0));
-        wrap.addView(bubble, new LinearLayout.LayoutParams(-2, -2));
+        TextView bubble = text(body, 15, TEXT, false);
+        bubble.setLineSpacing(dp(2), 1.0f);
+        bubble.setPadding(dp(15), dp(12), dp(15), dp(12));
+        bubble.setBackground(rounded(user ? 0xFF26364B : 0xFF19232F, 18, user ? 0xFF34465F : 0xFF263747, 1));
+        LinearLayout.LayoutParams bubbleLp = new LinearLayout.LayoutParams(-2, -2);
+        bubbleLp.width = Math.min(getResources().getDisplayMetrics().widthPixels - dp(76), dp(560));
+        wrap.addView(bubble, bubbleLp);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
         lp.bottomMargin = dp(12);
         chatMessages.addView(wrap, lp);
@@ -314,6 +339,7 @@ public class MainActivity extends Activity {
         }
         promptInput.setText("");
         messages.add("YOU\n" + prompt);
+        persistMessages();
         addMessageBubble("YOU", prompt, true);
         messages.add("BRO\nThinking...");
         addMessageBubble("BRO", "Thinking...", false);
@@ -331,6 +357,7 @@ public class MainActivity extends Activity {
                 generating = false;
                 if (!messages.isEmpty() && messages.get(messages.size() - 1).startsWith("BRO\n")) messages.remove(messages.size() - 1);
                 messages.add("BRO\n" + result);
+                persistMessages();
                 if ("chat".equals(currentPage)) {
                     chatMessages.removeAllViews();
                     for (String item : messages) {
@@ -359,6 +386,95 @@ public class MainActivity extends Activity {
         sendButton.setAlpha(enabled ? 1f : 0.42f);
     }
 
+    private void persistMessages() {
+        try {
+            JSONArray array = new JSONArray();
+            for (String item : messages) array.put(item);
+            getPreferences(MODE_PRIVATE).edit().putString(PREF_CHAT, array.toString()).apply();
+        } catch (Exception ignored) {}
+    }
+
+    private void restoreMessages() {
+        try {
+            String raw = getPreferences(MODE_PRIVATE).getString(PREF_CHAT, "[]");
+            JSONArray array = new JSONArray(raw);
+            for (int i = 0; i < array.length(); i++) messages.add(array.getString(i));
+        } catch (Exception ignored) { messages.clear(); }
+    }
+
+    private void exportChatZip() {
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("application/zip");
+        intent.putExtra(Intent.EXTRA_TITLE, "BRO-Chat-Backup.zip");
+        startActivityForResult(intent, EXPORT_CHAT_ZIP);
+    }
+
+    private void importChatZip() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("application/zip");
+        startActivityForResult(intent, IMPORT_CHAT_ZIP);
+    }
+
+    private void writeChatZip(Uri uri) {
+        worker.execute(() -> {
+            try (OutputStream raw = getContentResolver().openOutputStream(uri);
+                 ZipOutputStream zip = new ZipOutputStream(raw)) {
+                if (raw == null) throw new Exception("Cannot create ZIP file.");
+                JSONArray array = new JSONArray();
+                for (String item : messages) array.put(item);
+                zip.putNextEntry(new ZipEntry("BRO-chat-history.json"));
+                zip.write(array.toString(2).getBytes(StandardCharsets.UTF_8));
+                zip.closeEntry();
+                zip.putNextEntry(new ZipEntry("README.txt"));
+                zip.write("BRO Offline AI chat backup. Import this ZIP in BRO to restore the conversation.".getBytes(StandardCharsets.UTF_8));
+                zip.closeEntry();
+                mainHandler.post(() -> Toast.makeText(this, "Chat ZIP backup exported.", Toast.LENGTH_LONG).show());
+            } catch (Exception e) {
+                mainHandler.post(() -> Toast.makeText(this, "ZIP export failed: " + e.getMessage(), Toast.LENGTH_LONG).show());
+            }
+        });
+    }
+
+    private void readChatZip(Uri uri) {
+        worker.execute(() -> {
+            try (InputStream raw = getContentResolver().openInputStream(uri);
+                 ZipInputStream zip = new ZipInputStream(raw)) {
+                if (raw == null) throw new Exception("Cannot open ZIP file.");
+                JSONArray imported = null;
+                ZipEntry entry;
+                byte[] buffer = new byte[8192];
+                while ((entry = zip.getNextEntry()) != null) {
+                    if (!entry.isDirectory() && "BRO-chat-history.json".equals(entry.getName())) {
+                        ByteArrayOutputStream out = new ByteArrayOutputStream();
+                        int count;
+                        while ((count = zip.read(buffer)) != -1) {
+                            if (out.size() + count > 5 * 1024 * 1024) throw new Exception("Chat backup is too large.");
+                            out.write(buffer, 0, count);
+                        }
+                        imported = new JSONArray(new String(out.toByteArray(), StandardCharsets.UTF_8));
+                        break;
+                    }
+                    zip.closeEntry();
+                }
+                if (imported == null) throw new Exception("This ZIP does not contain a BRO chat backup.");
+                ArrayList<String> restored = new ArrayList<>();
+                for (int i = 0; i < imported.length(); i++) {
+                    String item = imported.getString(i);
+                    if (item.startsWith("YOU\n") || item.startsWith("BRO\n")) restored.add(item);
+                }
+                messages.clear(); messages.addAll(restored); persistMessages();
+                mainHandler.post(() -> {
+                    if ("chat".equals(currentPage)) showPage("chat");
+                    Toast.makeText(this, "Chat history restored from ZIP.", Toast.LENGTH_LONG).show();
+                });
+            } catch (Exception e) {
+                mainHandler.post(() -> Toast.makeText(this, "ZIP import failed: " + e.getMessage(), Toast.LENGTH_LONG).show());
+            }
+        });
+    }
+
     private void chooseModel() {
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
@@ -368,7 +484,10 @@ public class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode != PICK_MODEL || resultCode != RESULT_OK || data == null || data.getData() == null) return;
+        if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
+        if (requestCode == IMPORT_CHAT_ZIP) { readChatZip(data.getData()); return; }
+        if (requestCode == EXPORT_CHAT_ZIP) { writeChatZip(data.getData()); return; }
+        if (requestCode != PICK_MODEL) return;
         Uri uri = data.getData();
         worker.execute(() -> {
             try {
