@@ -19,3 +19,10 @@ The root `android-apk.yml` is a visible duplicate for convenience; keep both ide
 ## Model
 Import a compatible `.gguf` file from the app's Settings screen. The model file is not bundled in the APK.
 The current prompt formatting is tailored to Qwen2.5-Instruct ChatML models.
+
+
+## v1.5 Quick Response changes
+- Reduced maximum generated output from 160 to 48 tokens to shorten simple replies.
+- Reduced inference context to 1024 and batch sizes to lower memory pressure.
+- Limited CPU worker threads to a maximum of 3 for entry-level phones.
+- Both GitHub Actions workflow copies are included and identical.
