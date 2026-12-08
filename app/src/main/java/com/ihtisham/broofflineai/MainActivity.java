@@ -450,8 +450,8 @@ public class MainActivity extends Activity {
         updateSettingsStatus();
         worker.execute(() -> {
             // Keep CPU/RAM pressure reasonable on entry-level Android phones.
-            int threads = Math.max(2, Math.min(4, Runtime.getRuntime().availableProcessors() - 1));
-            boolean ok = nativeInit(modelFile.getAbsolutePath(), 1536, threads);
+            int threads = Math.max(2, Math.min(3, Runtime.getRuntime().availableProcessors() - 1));
+            boolean ok = nativeInit(modelFile.getAbsolutePath(), 1024, threads);
             String error = ok ? "Model loaded and ready for offline chat." : nativeGetLastError();
             mainHandler.post(() -> {
                 modelLoaded = ok;
