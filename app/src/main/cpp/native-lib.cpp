@@ -59,8 +59,9 @@ Java_com_ihtisham_broofflineai_MainActivity_nativeInit(
 
     llama_context_params ctx_params = llama_context_default_params();
     ctx_params.n_ctx = (uint32_t) (contextSize > 0 ? contextSize : 1024);
-    ctx_params.n_batch = 256;
-    ctx_params.n_ubatch = 64;
+    // Keep context and micro-batches conservative for low-memory mobile CPUs.
+    ctx_params.n_batch = 1024;
+    ctx_params.n_ubatch = 128;
     ctx_params.n_threads = (uint32_t) (threads > 0 ? threads : 2);
     ctx_params.n_threads_batch = ctx_params.n_threads;
     ctx_params.abort_callback = bro_abort_callback;
@@ -104,11 +105,11 @@ Java_com_ihtisham_broofflineai_MainActivity_nativeGenerate(
     // Qwen2.5-Instruct uses the ChatML message format.
     const std::string prompt =
             "<|im_start|>system\nYou are BRO, a helpful offline AI assistant. "
-            "Answer briefly and directly. For greetings, use one short sentence. Keep answers concise.\n<|im_end|>\n"
+            "Give clear and concise answers.\n<|im_end|>\n"
             "<|im_start|>user\n" + userPrompt +
             "<|im_end|>\n<|im_start|>assistant\n";
 
-    const int maxPromptTokens = 900;
+    const int maxPromptTokens = 768;
     std::vector<llama_token> tokens(maxPromptTokens);
     int n_tokens = llama_tokenize(vocab, prompt.c_str(), (int) prompt.size(),
                                   tokens.data(), (int) tokens.size(), true, true);
@@ -133,7 +134,8 @@ Java_com_ihtisham_broofflineai_MainActivity_nativeGenerate(
 
     std::string output;
     char piece[512];
-    const int maxNewTokens = 48;
+    // A shorter default completion reduces sustained CPU work on entry-level phones.
+    const int maxNewTokens = 96;
     for (int i = 0; i < maxNewTokens && !g_stop.load(); ++i) {
         llama_token token = llama_sampler_sample(g_sampler, g_ctx, -1);
         if (llama_vocab_is_eog(vocab, token)) break;
