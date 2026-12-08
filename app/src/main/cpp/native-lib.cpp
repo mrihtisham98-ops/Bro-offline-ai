@@ -7,6 +7,7 @@
 #include "llama.h"
 
 #define LOG_TAG "BRO-LLAMA"
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
 static llama_model * g_model = nullptr;
@@ -15,6 +16,13 @@ static llama_sampler * g_sampler = nullptr;
 static std::atomic<bool> g_stop(false);
 static std::mutex g_mutex;
 static std::string g_error;
+static std::atomic<bool> g_backend_initialized(false);
+
+// llama.cpp calls this during CPU graph evaluation. This makes STOP interrupt
+// an active decode instead of waiting for the current decode to finish.
+static bool bro_abort_callback(void *) {
+    return g_stop.load(std::memory_order_relaxed);
+}
 
 static void release_model() {
     if (g_sampler) { llama_sampler_free(g_sampler); g_sampler = nullptr; }
@@ -25,31 +33,43 @@ static void release_model() {
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_ihtisham_broofflineai_MainActivity_nativeInit(
         JNIEnv * env, jobject, jstring modelPath, jint contextSize, jint threads) {
+    if (modelPath == nullptr) return JNI_FALSE;
     const char * path = env->GetStringUTFChars(modelPath, nullptr);
+    if (path == nullptr) return JNI_FALSE;
+
     std::lock_guard<std::mutex> lock(g_mutex);
     release_model();
     g_error.clear();
     g_stop.store(false);
 
+    if (!g_backend_initialized.exchange(true)) {
+        llama_backend_init();
+    }
+
     llama_model_params model_params = llama_model_default_params();
     model_params.load_mode = LLAMA_LOAD_MODE_MMAP;
-    llama_backend_init();
     g_model = llama_model_load_from_file(path, model_params);
     env->ReleaseStringUTFChars(modelPath, path);
 
     if (!g_model) {
         g_error = "Could not load GGUF. Check file integrity and available RAM.";
+        LOGE("Model load failed");
         return JNI_FALSE;
     }
 
     llama_context_params ctx_params = llama_context_default_params();
-    ctx_params.n_ctx = (uint32_t) contextSize;
+    ctx_params.n_ctx = (uint32_t) (contextSize > 0 ? contextSize : 1024);
     ctx_params.n_batch = 512;
-    ctx_params.n_threads = threads;
-    ctx_params.n_threads_batch = threads;
+    ctx_params.n_ubatch = 128;
+    ctx_params.n_threads = (uint32_t) (threads > 0 ? threads : 2);
+    ctx_params.n_threads_batch = ctx_params.n_threads;
+    ctx_params.abort_callback = bro_abort_callback;
+    ctx_params.abort_callback_data = nullptr;
+
     g_ctx = llama_init_from_model(g_model, ctx_params);
     if (!g_ctx) {
-        g_error = "Could not create inference context. Try a smaller model or lower context size.";
+        g_error = "Could not create inference context. Close other apps and try again.";
+        LOGE("Context creation failed");
         release_model();
         return JNI_FALSE;
     }
@@ -59,14 +79,17 @@ Java_com_ihtisham_broofflineai_MainActivity_nativeInit(
     llama_sampler_chain_add(g_sampler, llama_sampler_init_top_p(0.90f, 1));
     llama_sampler_chain_add(g_sampler, llama_sampler_init_temp(0.70f));
     llama_sampler_chain_add(g_sampler, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+    LOGI("Model initialized: context=%u threads=%u", ctx_params.n_ctx, ctx_params.n_threads);
     return JNI_TRUE;
 }
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_ihtisham_broofflineai_MainActivity_nativeGenerate(
         JNIEnv * env, jobject, jstring jPrompt) {
+    if (jPrompt == nullptr) return env->NewStringUTF("Message is empty.");
     const char * promptChars = env->GetStringUTFChars(jPrompt, nullptr);
-    std::string prompt(promptChars);
+    if (promptChars == nullptr) return env->NewStringUTF("Could not read message.");
+    std::string userPrompt(promptChars);
     env->ReleaseStringUTFChars(jPrompt, promptChars);
 
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -75,47 +98,75 @@ Java_com_ihtisham_broofflineai_MainActivity_nativeGenerate(
     }
 
     g_stop.store(false);
+    llama_sampler_reset(g_sampler);
     const llama_vocab * vocab = llama_model_get_vocab(g_model);
-    int maxTokens = 2048;
-    std::vector<llama_token> tokens(maxTokens);
+
+    // Qwen2.5-Instruct uses the ChatML message format.
+    const std::string prompt =
+            "<|im_start|>system\nYou are BRO, a helpful offline AI assistant. "
+            "Give clear and concise answers.\n<|im_end|>\n"
+            "<|im_start|>user\n" + userPrompt +
+            "<|im_end|>\n<|im_start|>assistant\n";
+
+    const int maxPromptTokens = 900;
+    std::vector<llama_token> tokens(maxPromptTokens);
     int n_tokens = llama_tokenize(vocab, prompt.c_str(), (int) prompt.size(),
                                   tokens.data(), (int) tokens.size(), true, true);
     if (n_tokens < 0) {
-        tokens.resize(-n_tokens);
-        n_tokens = llama_tokenize(vocab, prompt.c_str(), (int) prompt.size(),
-                                  tokens.data(), (int) tokens.size(), true, true);
+        return env->NewStringUTF("Message is too long for the phone's local context. Try a shorter message.");
     }
-    if (n_tokens <= 0 || n_tokens > 1600) {
-        return env->NewStringUTF("Prompt is too long or could not be tokenized.");
+    if (n_tokens <= 0) {
+        return env->NewStringUTF("Could not tokenize the message.");
     }
+    tokens.resize(n_tokens);
 
     llama_memory_clear(llama_get_memory(g_ctx), true);
     llama_batch batch = llama_batch_get_one(tokens.data(), n_tokens);
-    if (llama_decode(g_ctx, batch) != 0) {
-        return env->NewStringUTF("Prompt evaluation failed. Try a smaller model.");
+    const int promptResult = llama_decode(g_ctx, batch);
+    if (promptResult != 0) {
+        LOGE("Prompt decode failed: %d", promptResult);
+        if (g_stop.load()) return env->NewStringUTF("Generation stopped.");
+        return env->NewStringUTF(promptResult == 1
+                ? "Prompt is too large for the model context. Try a shorter message."
+                : "Prompt evaluation failed. Check the model file and try again.");
     }
 
     std::string output;
-    char piece[256];
-    const int maxNewTokens = 384;
+    char piece[512];
+    const int maxNewTokens = 160;
     for (int i = 0; i < maxNewTokens && !g_stop.load(); ++i) {
         llama_token token = llama_sampler_sample(g_sampler, g_ctx, -1);
         if (llama_vocab_is_eog(vocab, token)) break;
 
         int n = llama_token_to_piece(vocab, token, piece, sizeof(piece), 0, true);
-        if (n > 0) output.append(piece, n);
+        if (n < 0) {
+            std::vector<char> largePiece((size_t)(-n));
+            n = llama_token_to_piece(vocab, token, largePiece.data(), (int)largePiece.size(), 0, true);
+            if (n > 0) output.append(largePiece.data(), n);
+        } else if (n > 0) {
+            output.append(piece, n);
+        }
 
         batch = llama_batch_get_one(&token, 1);
-        if (llama_decode(g_ctx, batch) != 0) break;
+        const int decodeResult = llama_decode(g_ctx, batch);
+        if (decodeResult != 0) {
+            if (g_stop.load()) break;
+            LOGE("Token decode failed at token %d: %d", i, decodeResult);
+            if (output.empty()) output = "Local inference decode error: " + std::to_string(decodeResult) + ".";
+            break;
+        }
     }
 
-    if (output.empty() && g_stop.load()) output = "Generation stopped.";
+    if (g_stop.load() && output.empty()) output = "Generation stopped.";
+    if (output.empty() && !g_stop.load()) output = "The model returned an empty response. Try again.";
+    LOGI("Generation finished. chars=%zu stopped=%d", output.size(), (int)g_stop.load());
     return env->NewStringUTF(output.c_str());
 }
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_ihtisham_broofflineai_MainActivity_nativeStop(JNIEnv *, jobject) {
-    g_stop.store(true);
+    g_stop.store(true, std::memory_order_relaxed);
+    LOGI("Stop requested");
 }
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -126,7 +177,8 @@ Java_com_ihtisham_broofflineai_MainActivity_nativeGetLastError(JNIEnv * env, job
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_ihtisham_broofflineai_MainActivity_nativeRelease(JNIEnv *, jobject) {
-    std::lock_guard<std::mutex> lock(g_mutex);
     g_stop.store(true);
+    std::lock_guard<std::mutex> lock(g_mutex);
     release_model();
+    LOGI("Model released");
 }
