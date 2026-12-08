@@ -449,8 +449,9 @@ public class MainActivity extends Activity {
         if (loadButton != null) { loadButton.setEnabled(false); loadButton.setText("LOADING MODEL..."); }
         updateSettingsStatus();
         worker.execute(() -> {
-            int threads = Math.max(2, Runtime.getRuntime().availableProcessors() - 1);
-            boolean ok = nativeInit(modelFile.getAbsolutePath(), 2048, threads);
+            // Keep CPU/RAM pressure reasonable on entry-level Android phones.
+            int threads = Math.max(2, Math.min(4, Runtime.getRuntime().availableProcessors() - 1));
+            boolean ok = nativeInit(modelFile.getAbsolutePath(), 1536, threads);
             String error = ok ? "Model loaded and ready for offline chat." : nativeGetLastError();
             mainHandler.post(() -> {
                 modelLoaded = ok;
