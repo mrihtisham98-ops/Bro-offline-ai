@@ -59,8 +59,7 @@ Java_com_ihtisham_broofflineai_MainActivity_nativeInit(
 
     llama_context_params ctx_params = llama_context_default_params();
     ctx_params.n_ctx = (uint32_t) (contextSize > 0 ? contextSize : 1024);
-    // Keep context and micro-batches conservative for low-memory mobile CPUs.
-    ctx_params.n_batch = 1024;
+    ctx_params.n_batch = 512;
     ctx_params.n_ubatch = 128;
     ctx_params.n_threads = (uint32_t) (threads > 0 ? threads : 2);
     ctx_params.n_threads_batch = ctx_params.n_threads;
@@ -86,12 +85,23 @@ Java_com_ihtisham_broofflineai_MainActivity_nativeInit(
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_ihtisham_broofflineai_MainActivity_nativeGenerate(
-        JNIEnv * env, jobject, jstring jPrompt) {
+        JNIEnv * env, jobject, jstring jPrompt, jobject listener) {
     if (jPrompt == nullptr) return env->NewStringUTF("Message is empty.");
     const char * promptChars = env->GetStringUTFChars(jPrompt, nullptr);
     if (promptChars == nullptr) return env->NewStringUTF("Could not read message.");
     std::string userPrompt(promptChars);
     env->ReleaseStringUTFChars(jPrompt, promptChars);
+    jclass listenerClass = listener ? env->GetObjectClass(listener) : nullptr;
+    jmethodID progressMethod = listenerClass ? env->GetMethodID(listenerClass, "onProgress", "(Ljava/lang/String;I)V") : nullptr;
+    auto reportProgress = [&](const std::string & stage, int percent) {
+        if (listener && progressMethod) {
+            jstring jStage = env->NewStringUTF(stage.c_str());
+            env->CallVoidMethod(listener, progressMethod, jStage, (jint)percent);
+            env->DeleteLocalRef(jStage);
+            if (env->ExceptionCheck()) env->ExceptionClear();
+        }
+    };
+    reportProgress("Reading your request", 3);
 
     std::lock_guard<std::mutex> lock(g_mutex);
     if (!g_model || !g_ctx || !g_sampler) {
@@ -109,7 +119,7 @@ Java_com_ihtisham_broofflineai_MainActivity_nativeGenerate(
             "<|im_start|>user\n" + userPrompt +
             "<|im_end|>\n<|im_start|>assistant\n";
 
-    const int maxPromptTokens = 768;
+    const int maxPromptTokens = 1150;
     std::vector<llama_token> tokens(maxPromptTokens);
     int n_tokens = llama_tokenize(vocab, prompt.c_str(), (int) prompt.size(),
                                   tokens.data(), (int) tokens.size(), true, true);
@@ -123,6 +133,7 @@ Java_com_ihtisham_broofflineai_MainActivity_nativeGenerate(
 
     llama_memory_clear(llama_get_memory(g_ctx), true);
     llama_batch batch = llama_batch_get_one(tokens.data(), n_tokens);
+    reportProgress("Preparing model context", 8);
     const int promptResult = llama_decode(g_ctx, batch);
     if (promptResult != 0) {
         LOGE("Prompt decode failed: %d", promptResult);
@@ -132,13 +143,15 @@ Java_com_ihtisham_broofflineai_MainActivity_nativeGenerate(
                 : "Prompt evaluation failed. Check the model file and try again.");
     }
 
+    reportProgress("Writing response", 10);
     std::string output;
     char piece[512];
-    // A shorter default completion reduces sustained CPU work on entry-level phones.
-    const int maxNewTokens = 96;
+    // Increased from 160: longer code answers are possible, subject to model/context limits.
+    const int maxNewTokens = 768;
+    bool reachedTokenLimit = true;
     for (int i = 0; i < maxNewTokens && !g_stop.load(); ++i) {
         llama_token token = llama_sampler_sample(g_sampler, g_ctx, -1);
-        if (llama_vocab_is_eog(vocab, token)) break;
+        if (llama_vocab_is_eog(vocab, token)) { reachedTokenLimit = false; break; }
 
         int n = llama_token_to_piece(vocab, token, piece, sizeof(piece), 0, true);
         if (n < 0) {
@@ -149,6 +162,11 @@ Java_com_ihtisham_broofflineai_MainActivity_nativeGenerate(
             output.append(piece, n);
         }
 
+        if ((i % 8) == 0) {
+            int percent = 10 + (int)((i * 86.0f) / maxNewTokens);
+            if (percent > 96) percent = 96;
+            reportProgress("Writing response · token " + std::to_string(i + 1), percent);
+        }
         batch = llama_batch_get_one(&token, 1);
         const int decodeResult = llama_decode(g_ctx, batch);
         if (decodeResult != 0) {
@@ -159,9 +177,16 @@ Java_com_ihtisham_broofflineai_MainActivity_nativeGenerate(
         }
     }
 
+    if (reachedTokenLimit && !g_stop.load()) {
+        size_t fenceCount = 0, fencePos = 0;
+        while ((fencePos = output.find("```", fencePos)) != std::string::npos) { ++fenceCount; fencePos += 3; }
+        if ((fenceCount % 2) != 0) output += "\n```";
+        output += "\n\n[Response limit reached after 768 tokens. The answer may be incomplete. Ask BRO: CONTINUE.]";
+    }
     if (g_stop.load() && output.empty()) output = "Generation stopped.";
     if (output.empty() && !g_stop.load()) output = "The model returned an empty response. Try again.";
     LOGI("Generation finished. chars=%zu stopped=%d", output.size(), (int)g_stop.load());
+    reportProgress(g_stop.load() ? "Generation stopped" : "Response ready", 100);
     return env->NewStringUTF(output.c_str());
 }
 
