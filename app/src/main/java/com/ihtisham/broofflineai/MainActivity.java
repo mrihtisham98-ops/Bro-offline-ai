@@ -10,7 +10,6 @@ import android.database.Cursor;
 import android.net.Uri;
 import android.provider.OpenableColumns;
 import android.graphics.Color;
-import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.text.Editable;
 import android.text.TextWatcher;
@@ -19,29 +18,34 @@ import android.view.View;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.content.Context;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.graphics.Typeface;
 import android.widget.*;
 
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
 import java.io.OutputStream;
-import java.io.ByteArrayOutputStream;
-import java.nio.charset.StandardCharsets;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 import java.util.zip.ZipOutputStream;
-import org.json.JSONArray;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public class MainActivity extends Activity {
     private static final int PICK_MODEL = 4101;
-    private static final int IMPORT_CHAT_ZIP = 4102;
-    private static final int EXPORT_CHAT_ZIP = 4103;
-    private static final String PREF_CHAT = "chat_backup_json";
+    private static final int PICK_PROJECT_ZIP = 4102;
+    private static final int EXPORT_PROJECT_ZIP = 4103;
     private static final String PREFS = "bro_settings";
     private static final String PREF_SELECTED_MODEL = "selected_model";
     private static final int BG = Color.rgb(10, 14, 25);
@@ -57,8 +61,18 @@ public class MainActivity extends Activity {
     private final List<String> messages = new ArrayList<>();
     private File modelsDir;
     private File modelFile;
+    private File projectDir;
+    private File selectedProjectFile;
+    private TextView projectSummary;
+    private LinearLayout projectFileList;
+    private static final int MAX_ZIP_ENTRIES = 10000;
+    private static final long MAX_UNZIPPED_BYTES = 100L * 1024L * 1024L;
+    private static final long MAX_SINGLE_FILE_BYTES = 20L * 1024L * 1024L;
     private boolean modelLoaded = false;
     private boolean generating = false;
+    private String assistantMode = "chat";
+    private TextView progressStatus;
+    private ProgressBar generationProgress;
     private String loadedModelName = "";
     private String currentPage = "home";
 
@@ -77,7 +91,8 @@ public class MainActivity extends Activity {
 
     static { System.loadLibrary("bro_llama"); }
     private native boolean nativeInit(String modelPath, int contextSize, int threads);
-    private native String nativeGenerate(String prompt);
+    private interface ProgressListener { void onProgress(String stage, int percent); }
+    private native String nativeGenerate(String prompt, ProgressListener listener);
     private native void nativeStop();
     private native void nativeRelease();
     private native String nativeGetLastError();
@@ -89,8 +104,9 @@ public class MainActivity extends Activity {
         getWindow().getDecorView().setSystemUiVisibility(0);
         modelsDir = new File(getFilesDir(), "models");
         if (!modelsDir.exists()) modelsDir.mkdirs();
+        projectDir = new File(getFilesDir(), "coding_workspace");
+        if (!projectDir.exists()) projectDir.mkdirs();
         buildShell();
-        restoreMessages();
         showPage("home");
     }
 
@@ -120,6 +136,7 @@ public class MainActivity extends Activity {
         content.removeAllViews();
         if ("home".equals(page)) buildHome();
         else if ("chat".equals(page)) buildChat();
+        else if ("workspace".equals(page)) buildWorkspace();
         else buildSettings();
         buildBottomNav();
     }
@@ -168,18 +185,25 @@ public class MainActivity extends Activity {
     }
 
     private void buildChat() {
-        addPageHeading("BRO", modelLoaded ? "Online on your device · Offline AI" : "Import and load a model to start chatting");
-        LinearLayout archiveBar = new LinearLayout(this);
-        archiveBar.setOrientation(LinearLayout.HORIZONTAL);
-        Button exportZip = secondaryButton("EXPORT ZIP");
-        exportZip.setOnClickListener(v -> exportChatZip());
-        Button importZip = secondaryButton("IMPORT ZIP");
-        importZip.setOnClickListener(v -> importChatZip());
-        LinearLayout.LayoutParams archiveLp = new LinearLayout.LayoutParams(0, dp(40), 1);
-        archiveLp.rightMargin = dp(7);
-        archiveBar.addView(exportZip, archiveLp);
-        archiveBar.addView(importZip, new LinearLayout.LayoutParams(0, dp(40), 1));
-        content.addView(archiveBar, matchWrap(0, dp(8)));
+        addPageHeading("Chat with BRO", modelLoaded ? "Offline model ready" : "Set up a model in Settings to begin");
+        LinearLayout modeBar = new LinearLayout(this);
+        modeBar.setOrientation(LinearLayout.HORIZONTAL);
+        modeBar.setPadding(0, 0, 0, dp(10));
+        addModeButton(modeBar, "CHAT", "chat");
+        addModeButton(modeBar, "CODE", "code");
+        addModeButton(modeBar, "STUDY", "study");
+        content.addView(modeBar, matchWrap(0, dp(46)));
+        LinearLayout progressCard = card();
+        progressCard.setPadding(dp(12), dp(10), dp(12), dp(10));
+        progressStatus = text(generating ? "Preparing model..." : "Ready", 12, MUTED, false);
+        progressCard.addView(progressStatus);
+        generationProgress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        generationProgress.setMax(100);
+        generationProgress.setProgress(0);
+        LinearLayout.LayoutParams progressLp = matchWrap(0, dp(6));
+        progressLp.topMargin = dp(7);
+        progressCard.addView(generationProgress, progressLp);
+        content.addView(progressCard, matchWrap(0, dp(10)));
         chatScroll = new ScrollView(this);
         chatScroll.setFillViewport(true);
         chatMessages = new LinearLayout(this);
@@ -242,6 +266,17 @@ public class MainActivity extends Activity {
         chatScroll.post(() -> chatScroll.fullScroll(View.FOCUS_DOWN));
     }
 
+    private void addModeButton(LinearLayout parent, String label, String mode) {
+        Button b = secondaryButton(label);
+        b.setTextSize(11);
+        b.setBackground(rounded(assistantMode.equals(mode) ? TEAL : PANEL_2, 13, assistantMode.equals(mode) ? TEAL : 0, assistantMode.equals(mode) ? 1 : 0));
+        b.setTextColor(assistantMode.equals(mode) ? BG : TEXT);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(42), 1);
+        lp.rightMargin = dp(5);
+        parent.addView(b, lp);
+        b.setOnClickListener(v -> { if (generating) return; assistantMode = mode; showPage("chat"); });
+    }
+
     private void buildSettings() {
         addPageHeading("Model & Settings", "Import and manage on-device AI models");
         LinearLayout modelCard = card();
@@ -271,6 +306,204 @@ public class MainActivity extends Activity {
         content.addView(hint);
     }
 
+    private void buildWorkspace() {
+        addPageHeading("Coding Workspace", "Offline project ZIP manager · files stay on this phone");
+        LinearLayout intro = card(); intro.setPadding(dp(15), dp(14), dp(15), dp(14));
+        addLabel(intro, "PROJECT STATUS", TEAL, 11);
+        projectSummary = text(projectSummaryText(), 13, TEXT, false);
+        intro.addView(projectSummary);
+        content.addView(intro, matchWrap(0, dp(12)));
+
+        Button importZip = primaryButton("IMPORT PROJECT ZIP");
+        importZip.setOnClickListener(v -> chooseProjectZip());
+        content.addView(importZip, matchWrap(0, dp(8)));
+        Button exportZip = secondaryButton("EXPORT COMPLETE PROJECT ZIP");
+        exportZip.setOnClickListener(v -> exportProjectZip());
+        content.addView(exportZip, matchWrap(0, dp(14)));
+
+        LinearLayout selected = card(); selected.setPadding(dp(14), dp(13), dp(14), dp(13));
+        addLabel(selected, "SELECTED SOURCE FILE", MUTED, 10);
+        TextView selectedName = text(selectedProjectFile == null ? "No file selected" : relativePath(selectedProjectFile), 13, TEXT, true);
+        selected.addView(selectedName);
+        Button view = secondaryButton("VIEW SELECTED FILE");
+        view.setOnClickListener(v -> { if (selectedProjectFile == null || !selectedProjectFile.isFile()) toast("Pehle neeche se file select karein."); else viewProjectFile(selectedProjectFile); });
+        selected.addView(view, matchWrap(dp(7), 0));
+        Button ask = primaryButton("ASK BRO ABOUT SELECTED FILE");
+        ask.setOnClickListener(v -> askAboutSelectedFile());
+        selected.addView(ask, matchWrap(0, 0));
+        content.addView(selected, matchWrap(0, dp(14)));
+
+        addLabel(content, "PROJECT FILES", MUTED, 11);
+        projectFileList = new LinearLayout(this); projectFileList.setOrientation(LinearLayout.VERTICAL);
+        content.addView(projectFileList, matchWrap(0, 0));
+        refreshProjectFileList();
+        TextView note = text("Safety limits: maximum 10,000 ZIP entries, 100 MB total extracted data, and 20 MB per file. ZIP paths are checked to block path traversal. This workspace currently imports, browses, reads, and exports project files; automatic AI code replacement is not enabled yet.", 11, MUTED, false);
+        note.setPadding(0, dp(14), 0, dp(8)); content.addView(note);
+    }
+
+    private String projectSummaryText() {
+        int[] stats = countProjectFiles();
+        return stats[0] == 0 ? "No project imported yet. Import a ZIP to begin." : stats[0] + " files · " + stats[1] + " KB extracted\nWorkspace: private app storage";
+    }
+
+    private int[] countProjectFiles() {
+        int[] result = new int[]{0, 0};
+        if (projectDir == null || !projectDir.exists()) return result;
+        ArrayList<File> files = new ArrayList<>(); collectFiles(projectDir, files);
+        for (File f : files) { result[0]++; result[1] += (int)Math.min(Integer.MAX_VALUE, f.length() / 1024); }
+        return result;
+    }
+
+    private void collectFiles(File dir, List<File> out) {
+        File[] children = dir.listFiles(); if (children == null) return;
+        Arrays.sort(children, (a,b) -> a.getName().compareToIgnoreCase(b.getName()));
+        for (File f : children) { if (f.isDirectory()) collectFiles(f, out); else if (f.isFile()) out.add(f); }
+    }
+
+    private void refreshProjectFileList() {
+        if (projectFileList == null) return;
+        projectFileList.removeAllViews();
+        ArrayList<File> files = new ArrayList<>(); collectFiles(projectDir, files);
+        if (files.isEmpty()) { projectFileList.addView(text("Imported project files yahan nazar aayengi.", 13, MUTED, false)); }
+        int visibleCount = Math.min(files.size(), 250);
+        for (int index = 0; index < visibleCount; index++) {
+            File f = files.get(index);
+            Button item = secondaryButton((selectedProjectFile != null && selectedProjectFile.equals(f) ? "●  " : "○  ") + relativePath(f) + "  ·  " + Math.max(1, f.length()/1024) + " KB");
+            item.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            item.setOnClickListener(v -> { selectedProjectFile = f; refreshProjectFileList(); Toast.makeText(this, "Selected: " + relativePath(f), Toast.LENGTH_SHORT).show(); });
+            projectFileList.addView(item, matchWrap(dp(5), 0));
+        }
+        if (files.size() > visibleCount) projectFileList.addView(text("Showing first 250 of " + files.size() + " files. Search/filter can be added in a later update.", 11, MUTED, false));
+        if (projectSummary != null) projectSummary.setText(projectSummaryText());
+    }
+
+    private String relativePath(File f) {
+        String base = projectDir.getAbsolutePath(); String path = f.getAbsolutePath();
+        return path.startsWith(base) ? path.substring(base.length()).replace(File.separatorChar, '/') : f.getName();
+    }
+
+    private void chooseProjectZip() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT); intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("application/zip");
+        try { startActivityForResult(intent, PICK_PROJECT_ZIP); }
+        catch (Exception e) { intent.setType("*/*"); startActivityForResult(intent, PICK_PROJECT_ZIP); }
+    }
+
+    private void importProjectZip(Uri uri) {
+        worker.execute(() -> {
+            File staging = new File(getFilesDir(), "coding_workspace_import_tmp");
+            try {
+                deleteRecursively(staging); if (!staging.mkdirs() && !staging.isDirectory()) throw new Exception("Cannot create temporary workspace");
+                int entries = 0; long total = 0;
+                try (InputStream raw = getContentResolver().openInputStream(uri); ZipInputStream zin = new ZipInputStream(new BufferedInputStream(raw))) {
+                    if (raw == null) throw new Exception("Selected ZIP cannot be opened");
+                    ZipEntry entry;
+                    byte[] buffer = new byte[8192];
+                    while ((entry = zin.getNextEntry()) != null) {
+                        if (++entries > MAX_ZIP_ENTRIES) throw new Exception("ZIP has more than 10,000 entries");
+                        String name = entry.getName().replace('\\', '/');
+                        if (name.startsWith("/") || name.matches("^[A-Za-z]:.*")) throw new Exception("Unsafe absolute ZIP path: " + name);
+                        File out = new File(staging, name);
+                        String canonicalRoot = staging.getCanonicalPath() + File.separator;
+                        if (!out.getCanonicalPath().equals(staging.getCanonicalPath()) && !out.getCanonicalPath().startsWith(canonicalRoot)) throw new Exception("Unsafe ZIP path blocked: " + name);
+                        if (entry.isDirectory()) { if (!out.exists() && !out.mkdirs()) throw new Exception("Cannot create folder"); }
+                        else {
+                            File parent = out.getParentFile(); if (parent != null && !parent.exists() && !parent.mkdirs()) throw new Exception("Cannot create folder");
+                            long fileBytes = 0;
+                            try (FileOutputStream fout = new FileOutputStream(out)) {
+                                int n; while ((n = zin.read(buffer)) != -1) {
+                                    fileBytes += n; total += n;
+                                    if (fileBytes > MAX_SINGLE_FILE_BYTES) throw new Exception("A ZIP file exceeds 20 MB: " + name);
+                                    if (total > MAX_UNZIPPED_BYTES) throw new Exception("Extracted project exceeds 100 MB");
+                                    fout.write(buffer, 0, n);
+                                }
+                            }
+                        }
+                        zin.closeEntry();
+                    }
+                }
+                if (entries == 0) throw new Exception("ZIP is empty or invalid");
+                deleteRecursively(projectDir);
+                if (!staging.renameTo(projectDir)) { copyDirectory(staging, projectDir); deleteRecursively(staging); }
+                selectedProjectFile = null;
+                final int importedEntries = entries;
+                mainHandler.post(() -> { if ("workspace".equals(currentPage)) { refreshProjectFileList(); } Toast.makeText(this, "Project imported successfully. " + importedEntries + " ZIP entries checked.", Toast.LENGTH_LONG).show(); });
+            } catch (Exception e) {
+                deleteRecursively(staging);
+                String msg = e.getMessage() == null ? "ZIP import failed" : e.getMessage();
+                mainHandler.post(() -> Toast.makeText(this, "Import failed: " + msg, Toast.LENGTH_LONG).show());
+            }
+        });
+        Toast.makeText(this, "ZIP import started. Please wait...", Toast.LENGTH_SHORT).show();
+    }
+
+    private void exportProjectZip() {
+        ArrayList<File> files = new ArrayList<>(); collectFiles(projectDir, files);
+        if (files.isEmpty()) { toast("Export se pehle project ZIP import karein."); return; }
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT); intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("application/zip"); intent.putExtra(Intent.EXTRA_TITLE, "BRO-Edited-Project.zip");
+        startActivityForResult(intent, EXPORT_PROJECT_ZIP);
+    }
+
+    private void writeProjectZip(Uri destination) {
+        worker.execute(() -> {
+            try (OutputStream raw = getContentResolver().openOutputStream(destination); ZipOutputStream zout = new ZipOutputStream(new BufferedOutputStream(raw))) {
+                if (raw == null) throw new Exception("Cannot create output ZIP");
+                ArrayList<File> files = new ArrayList<>(); collectFiles(projectDir, files); byte[] buffer = new byte[8192];
+                for (File f : files) {
+                    zout.putNextEntry(new ZipEntry(relativePath(f)));
+                    try (InputStream in = new BufferedInputStream(new java.io.FileInputStream(f))) { int n; while ((n=in.read(buffer))!=-1) zout.write(buffer,0,n); }
+                    zout.closeEntry();
+                }
+                mainHandler.post(() -> toast("Complete project ZIP export ho gaya."));
+            } catch (Exception e) { String m=e.getMessage(); mainHandler.post(() -> toast("Export failed: " + m)); }
+        });
+    }
+
+    private void viewProjectFile(File file) {
+        worker.execute(() -> {
+            try {
+                if (file.length() > 2L*1024L*1024L) throw new Exception("File 2 MB se bari hai; viewer mein nahi khol sakte.");
+                byte[] bytes = new byte[(int)file.length()];
+                try (InputStream in = new java.io.FileInputStream(file)) { int off=0,n; while(off<bytes.length && (n=in.read(bytes,off,bytes.length-off))>0) off+=n; }
+                String body = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
+                if (body.indexOf('\u0000') >= 0) throw new Exception("Binary file ko text viewer mein nahi khola ja sakta.");
+                if (body.length()>18000) body=body.substring(0,18000)+"\n\n[Viewer preview limited to first 18,000 characters.]";
+                final String shown=body;
+                mainHandler.post(() -> { android.app.AlertDialog.Builder b=new android.app.AlertDialog.Builder(this); b.setTitle(relativePath(file)); TextView tv=text(shown,12,TEXT,false); tv.setTextIsSelectable(true); ScrollView sc=new ScrollView(this); sc.setPadding(dp(12),dp(8),dp(12),dp(8)); sc.addView(tv); b.setView(sc); b.setPositiveButton("CLOSE",null); b.show(); });
+            } catch(Exception e) { String m=e.getMessage(); mainHandler.post(() -> toast("Cannot view file: "+m)); }
+        });
+    }
+
+    private void askAboutSelectedFile() {
+        if (selectedProjectFile == null || !selectedProjectFile.isFile()) { toast("Pehle project list se file select karein."); return; }
+        if (!modelLoaded) { toast("Pehle Settings se GGUF model load karein."); return; }
+        final EditText question = new EditText(this); question.setHint("Is file mein kya samajhna ya check karna hai?"); question.setTextColor(TEXT); question.setHintTextColor(MUTED);
+        new android.app.AlertDialog.Builder(this).setTitle("Ask BRO · " + selectedProjectFile.getName()).setView(question)
+                .setNegativeButton("CANCEL",null).setPositiveButton("ASK",(d,w)->runFileQuestion(selectedProjectFile,question.getText().toString().trim())).show();
+    }
+
+    private void runFileQuestion(File file, String question) {
+        if (question.isEmpty()) { toast("Sawal likhein."); return; }
+        worker.execute(() -> {
+            try {
+                if (file.length()>2L*1024L*1024L) throw new Exception("File bohat bari hai; pehle chhoti source file select karein.");
+                byte[] bytes = new byte[(int)file.length()];
+                try(InputStream in=new java.io.FileInputStream(file)){int off=0,n;while(off<bytes.length&&(n=in.read(bytes,off,bytes.length-off))>0)off+=n;}
+                String code=new String(bytes,java.nio.charset.StandardCharsets.UTF_8);
+                if(code.indexOf('\u0000')>=0) throw new Exception("Selected file binary hai, text source nahi.");
+                if(code.length()>2600) code=code.substring(0,2600)+"\n[File truncated for model context. This is only a preview, not the complete file.]";
+                String prompt="You are BRO, an offline coding assistant. Analyze only the provided source excerpt. Do not claim you changed the file. If context is incomplete, say so.\nFILE: "+relativePath(file)+"\nUSER QUESTION: "+question+"\nSOURCE EXCERPT:\n```\n"+code+"\n```";
+                String answer=nativeGenerate(prompt, null); mainHandler.post(()->new android.app.AlertDialog.Builder(this).setTitle("BRO · File analysis").setMessage(answer).setPositiveButton("CLOSE",null).show());
+            } catch(Exception e){String m=e.getMessage();mainHandler.post(()->toast("Analysis failed: "+m));}
+        });
+        toast("BRO selected file ka relevant excerpt analyze kar raha hai...");
+    }
+
+    private void deleteRecursively(File f) { if(f==null||!f.exists())return; if(f.isDirectory()){File[] c=f.listFiles();if(c!=null)for(File x:c)deleteRecursively(x);} f.delete(); }
+    private void copyDirectory(File from, File to) throws Exception { if(from.isDirectory()){if(!to.exists()&&!to.mkdirs())throw new Exception("Cannot create workspace folder");File[] c=from.listFiles();if(c!=null)for(File x:c)copyDirectory(x,new File(to,x.getName()));}else{File parent=to.getParentFile();if(parent!=null&&!parent.exists())parent.mkdirs();try(InputStream in=new java.io.FileInputStream(from);OutputStream out=new FileOutputStream(to)){byte[] b=new byte[8192];int n;while((n=in.read(b))!=-1)out.write(b,0,n);}} }
+    private void toast(String message) { Toast.makeText(this,message,Toast.LENGTH_LONG).show(); }
+
     private void addTopBrand(String name, String subtitle) {
         TextView brand = text(name, 34, TEXT, true);
         brand.setLetterSpacing(0.12f);
@@ -295,6 +528,7 @@ public class MainActivity extends Activity {
         bottomNav.removeAllViews();
         addNavItem("⌂", "Home", "home");
         addNavItem("＋", "Chat", "chat");
+        addNavItem("▦", "Workspace", "workspace");
         addNavItem("⚙", "Settings", "settings");
     }
 
@@ -317,55 +551,122 @@ public class MainActivity extends Activity {
         TextView label = text(who, 10, user ? PURPLE : TEAL, true);
         label.setPadding(dp(5), dp(2), dp(5), dp(4));
         wrap.addView(label);
-        TextView bubble = text(body, 15, TEXT, false);
-        bubble.setLineSpacing(dp(2), 1.0f);
-        bubble.setPadding(dp(15), dp(12), dp(15), dp(12));
-        bubble.setBackground(rounded(user ? 0xFF26364B : 0xFF19232F, 18, user ? 0xFF34465F : 0xFF263747, 1));
-        LinearLayout.LayoutParams bubbleLp = new LinearLayout.LayoutParams(-2, -2);
-        bubbleLp.width = Math.min(getResources().getDisplayMetrics().widthPixels - dp(76), dp(560));
-        wrap.addView(bubble, bubbleLp);
+        if (!user && body != null && body.contains("```")) {
+            Pattern pattern = Pattern.compile("```([^\\n`]*)\\n([\\s\\S]*?)```", Pattern.MULTILINE);
+            Matcher matcher = pattern.matcher(body);
+            int cursor = 0;
+            while (matcher.find()) {
+                String before = body.substring(cursor, matcher.start()).trim();
+                if (!before.isEmpty()) addPlainMessagePart(wrap, before);
+                String code = matcher.group(2).trim();
+                addCodeCard(wrap, matcher.group(1).trim(), code);
+                cursor = matcher.end();
+            }
+            String after = body.substring(cursor).trim();
+            if (!after.isEmpty()) addPlainMessagePart(wrap, after);
+            if (cursor == 0) addPlainMessagePart(wrap, body);
+        } else {
+            addPlainMessagePart(wrap, body);
+        }
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
         lp.bottomMargin = dp(12);
         chatMessages.addView(wrap, lp);
     }
 
+    private void addPlainMessagePart(LinearLayout parent, String value) {
+        TextView bubble = text(value, 14, TEXT, false);
+        bubble.setPadding(dp(13), dp(11), dp(13), dp(11));
+        bubble.setBackground(rounded(PANEL_2, 17, 0, 0));
+        bubble.setTextIsSelectable(true);
+        parent.addView(bubble, new LinearLayout.LayoutParams(-2, -2));
+    }
+
+    private void addCodeCard(LinearLayout parent, String language, String code) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(10), dp(8), dp(10), dp(8));
+        card.setBackground(rounded(0xFF101827, 13, TEAL, 1));
+        LinearLayout top = new LinearLayout(this);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        TextView lang = text(language.isEmpty() ? "CODE" : language.toUpperCase(), 10, TEAL, true);
+        top.addView(lang, new LinearLayout.LayoutParams(0, -2, 1));
+        Button copy = secondaryButton("COPY CODE");
+        copy.setTextSize(10);
+        copy.setOnClickListener(v -> {
+            ClipboardManager cm = (ClipboardManager)getSystemService(Context.CLIPBOARD_SERVICE);
+            cm.setPrimaryClip(ClipData.newPlainText("BRO code", code));
+            toast("Sirf code copy ho gaya.");
+        });
+        top.addView(copy, new LinearLayout.LayoutParams(-2, dp(36)));
+        card.addView(top);
+        TextView codeView = text(code, 12, 0xFFE5EDF8, false);
+        codeView.setTypeface(Typeface.MONOSPACE);
+        codeView.setTextIsSelectable(true);
+        codeView.setPadding(dp(5), dp(9), dp(5), dp(7));
+        card.addView(codeView);
+        LinearLayout.LayoutParams lp = matchWrap(0, dp(8));
+        parent.addView(card, lp);
+    }
+
     private void sendPrompt() {
         if (promptInput == null || generating) return;
-        String prompt = promptInput.getText().toString().trim();
-        if (prompt.isEmpty()) return;
+        String userText = promptInput.getText().toString().trim();
+        if (userText.isEmpty()) return;
         if (!modelLoaded) {
             Toast.makeText(this, "Pehle Settings mein GGUF model import aur load karein.", Toast.LENGTH_LONG).show();
             return;
         }
+        final String mode = assistantMode;
+        String instruction;
+        if ("code".equals(mode)) {
+            instruction = "You are BRO CODE, a careful offline programming assistant. Solve the user's coding request. Give the complete requested code, not only 2-3 lines. Never use ellipses or say 'rest unchanged'. Put every code block inside triple-backtick fences with a language label. If the answer is too large for one response, clearly state which part is complete and ask to continue; never pretend an incomplete file is complete. Explain exact file placement briefly.";
+        } else if ("study".equals(mode)) {
+            instruction = "You are BRO STUDY, a patient offline tutor. Teach step by step in simple language, explain why, give a small example and a short recap. Ask a check question when useful.";
+        } else {
+            instruction = "You are BRO CHAT, a helpful offline assistant. Answer naturally, clearly and accurately. Keep answers concise unless detail is requested.";
+        }
+        final String fullPrompt = instruction + "\nUSER REQUEST: " + userText;
         promptInput.setText("");
-        messages.add("YOU\n" + prompt);
-        persistMessages();
-        addMessageBubble("YOU", prompt, true);
-        messages.add("BRO\nThinking...");
-        addMessageBubble("BRO", "Thinking...", false);
+        messages.add("YOU\n[" + mode.toUpperCase() + "] " + userText);
+        addMessageBubble("YOU · " + mode.toUpperCase(), userText, true);
+        messages.add("BRO\nWorking...");
+        addMessageBubble("BRO", "Preparing " + mode + " assistant...", false);
         generating = true;
+        if (progressStatus != null) progressStatus.setText("Preparing request · 0%");
+        if (generationProgress != null) generationProgress.setProgress(0);
         updateSendState();
         if (stopButton != null) { stopButton.setEnabled(true); stopButton.setAlpha(1f); }
         if (chatScroll != null) chatScroll.post(() -> chatScroll.fullScroll(View.FOCUS_DOWN));
         ((InputMethodManager)getSystemService(Context.INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(promptInput.getWindowToken(), 0);
         worker.execute(() -> {
             String answer;
-            try { answer = nativeGenerate(prompt); }
-            catch (Throwable e) { answer = "Generation error: " + e.getMessage(); }
+            try {
+                answer = nativeGenerate(fullPrompt, (stage, percent) -> mainHandler.post(() -> {
+                    String visibleStage = stage;
+                    if (stage.startsWith("Writing response")) {
+                        if ("code".equals(mode)) visibleStage = stage.replace("Writing response", "Writing code");
+                        else if ("study".equals(mode)) visibleStage = stage.replace("Writing response", "Preparing lesson");
+                        else visibleStage = stage.replace("Writing response", "Generating conversation");
+                    }
+                    if (progressStatus != null) progressStatus.setText(visibleStage + " · " + percent + "%");
+                    if (generationProgress != null) generationProgress.setProgress(percent);
+                }));
+            } catch (Throwable e) { answer = "Generation error: " + e.getMessage(); }
             final String result = answer == null || answer.trim().isEmpty() ? "No response generated." : answer.trim();
             mainHandler.post(() -> {
                 generating = false;
                 if (!messages.isEmpty() && messages.get(messages.size() - 1).startsWith("BRO\n")) messages.remove(messages.size() - 1);
                 messages.add("BRO\n" + result);
-                persistMessages();
                 if ("chat".equals(currentPage)) {
                     chatMessages.removeAllViews();
                     for (String item : messages) {
                         int split = item.indexOf("\n");
-                        if (split > 0) addMessageBubble(item.substring(0, split), item.substring(split + 1), "YOU".equals(item.substring(0, split)));
+                        if (split > 0) addMessageBubble(item.substring(0, split), item.substring(split + 1), item.startsWith("YOU\n"));
                     }
                     chatScroll.post(() -> chatScroll.fullScroll(View.FOCUS_DOWN));
                 }
+                if (progressStatus != null) progressStatus.setText("Response complete · 100%");
+                if (generationProgress != null) generationProgress.setProgress(100);
                 updateSendState();
                 if (stopButton != null) { stopButton.setEnabled(false); stopButton.setAlpha(0.4f); }
             });
@@ -386,95 +687,6 @@ public class MainActivity extends Activity {
         sendButton.setAlpha(enabled ? 1f : 0.42f);
     }
 
-    private void persistMessages() {
-        try {
-            JSONArray array = new JSONArray();
-            for (String item : messages) array.put(item);
-            getPreferences(MODE_PRIVATE).edit().putString(PREF_CHAT, array.toString()).apply();
-        } catch (Exception ignored) {}
-    }
-
-    private void restoreMessages() {
-        try {
-            String raw = getPreferences(MODE_PRIVATE).getString(PREF_CHAT, "[]");
-            JSONArray array = new JSONArray(raw);
-            for (int i = 0; i < array.length(); i++) messages.add(array.getString(i));
-        } catch (Exception ignored) { messages.clear(); }
-    }
-
-    private void exportChatZip() {
-        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
-        intent.addCategory(Intent.CATEGORY_OPENABLE);
-        intent.setType("application/zip");
-        intent.putExtra(Intent.EXTRA_TITLE, "BRO-Chat-Backup.zip");
-        startActivityForResult(intent, EXPORT_CHAT_ZIP);
-    }
-
-    private void importChatZip() {
-        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-        intent.addCategory(Intent.CATEGORY_OPENABLE);
-        intent.setType("application/zip");
-        startActivityForResult(intent, IMPORT_CHAT_ZIP);
-    }
-
-    private void writeChatZip(Uri uri) {
-        worker.execute(() -> {
-            try (OutputStream raw = getContentResolver().openOutputStream(uri);
-                 ZipOutputStream zip = new ZipOutputStream(raw)) {
-                if (raw == null) throw new Exception("Cannot create ZIP file.");
-                JSONArray array = new JSONArray();
-                for (String item : messages) array.put(item);
-                zip.putNextEntry(new ZipEntry("BRO-chat-history.json"));
-                zip.write(array.toString(2).getBytes(StandardCharsets.UTF_8));
-                zip.closeEntry();
-                zip.putNextEntry(new ZipEntry("README.txt"));
-                zip.write("BRO Offline AI chat backup. Import this ZIP in BRO to restore the conversation.".getBytes(StandardCharsets.UTF_8));
-                zip.closeEntry();
-                mainHandler.post(() -> Toast.makeText(this, "Chat ZIP backup exported.", Toast.LENGTH_LONG).show());
-            } catch (Exception e) {
-                mainHandler.post(() -> Toast.makeText(this, "ZIP export failed: " + e.getMessage(), Toast.LENGTH_LONG).show());
-            }
-        });
-    }
-
-    private void readChatZip(Uri uri) {
-        worker.execute(() -> {
-            try (InputStream raw = getContentResolver().openInputStream(uri);
-                 ZipInputStream zip = new ZipInputStream(raw)) {
-                if (raw == null) throw new Exception("Cannot open ZIP file.");
-                JSONArray imported = null;
-                ZipEntry entry;
-                byte[] buffer = new byte[8192];
-                while ((entry = zip.getNextEntry()) != null) {
-                    if (!entry.isDirectory() && "BRO-chat-history.json".equals(entry.getName())) {
-                        ByteArrayOutputStream out = new ByteArrayOutputStream();
-                        int count;
-                        while ((count = zip.read(buffer)) != -1) {
-                            if (out.size() + count > 5 * 1024 * 1024) throw new Exception("Chat backup is too large.");
-                            out.write(buffer, 0, count);
-                        }
-                        imported = new JSONArray(new String(out.toByteArray(), StandardCharsets.UTF_8));
-                        break;
-                    }
-                    zip.closeEntry();
-                }
-                if (imported == null) throw new Exception("This ZIP does not contain a BRO chat backup.");
-                ArrayList<String> restored = new ArrayList<>();
-                for (int i = 0; i < imported.length(); i++) {
-                    String item = imported.getString(i);
-                    if (item.startsWith("YOU\n") || item.startsWith("BRO\n")) restored.add(item);
-                }
-                messages.clear(); messages.addAll(restored); persistMessages();
-                mainHandler.post(() -> {
-                    if ("chat".equals(currentPage)) showPage("chat");
-                    Toast.makeText(this, "Chat history restored from ZIP.", Toast.LENGTH_LONG).show();
-                });
-            } catch (Exception e) {
-                mainHandler.post(() -> Toast.makeText(this, "ZIP import failed: " + e.getMessage(), Toast.LENGTH_LONG).show());
-            }
-        });
-    }
-
     private void chooseModel() {
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
@@ -485,10 +697,10 @@ public class MainActivity extends Activity {
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
-        if (requestCode == IMPORT_CHAT_ZIP) { readChatZip(data.getData()); return; }
-        if (requestCode == EXPORT_CHAT_ZIP) { writeChatZip(data.getData()); return; }
-        if (requestCode != PICK_MODEL) return;
         Uri uri = data.getData();
+        if (requestCode == PICK_PROJECT_ZIP) { importProjectZip(uri); return; }
+        if (requestCode == EXPORT_PROJECT_ZIP) { writeProjectZip(uri); return; }
+        if (requestCode != PICK_MODEL) return;
         worker.execute(() -> {
             try {
                 nativeRelease();
@@ -569,8 +781,8 @@ public class MainActivity extends Activity {
         updateSettingsStatus();
         worker.execute(() -> {
             // Keep CPU/RAM pressure reasonable on entry-level Android phones.
-            int threads = Math.max(2, Math.min(3, Runtime.getRuntime().availableProcessors() - 1));
-            boolean ok = nativeInit(modelFile.getAbsolutePath(), 1024, threads);
+            int threads = Math.max(2, Math.min(4, Runtime.getRuntime().availableProcessors() - 1));
+            boolean ok = nativeInit(modelFile.getAbsolutePath(), 2048, threads);
             String error = ok ? "Model loaded and ready for offline chat." : nativeGetLastError();
             mainHandler.post(() -> {
                 modelLoaded = ok;
